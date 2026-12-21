@@ -673,6 +673,8 @@ input[type="range"]{width:100%;height:4px;background:var(--s3);border-radius:2px
 #page-steps .st-quick{margin-top:1.1rem;padding-top:1rem;border-top:1px solid var(--border);font-family:'DM Sans',-apple-system,BlinkMacSystemFont,sans-serif}
 #page-steps .st-quick-lbl{font-size:0.65rem;font-weight:700;letter-spacing:0.09em;text-transform:uppercase;color:var(--muted2);margin-bottom:0.5rem}
 #page-steps .st-chips{display:grid;grid-template-columns:repeat(4,1fr);gap:0.45rem}
+#page-steps #sc-count.st-bump{animation:stBump .28s ease-out}
+@keyframes stBump{0%{transform:scale(1)}40%{transform:scale(1.06)}100%{transform:scale(1)}}
 #page-steps .st-chip{border:none;background:var(--s2);color:var(--teal);font-family:inherit;font-size:0.8rem;font-weight:700;padding:0.65rem 0.2rem;border-radius:var(--r-sm);cursor:pointer;transition:all var(--trans);touch-action:manipulation;-webkit-tap-highlight-color:transparent;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;min-height:44px}
 #page-steps .st-chip:active{transform:scale(0.95);background:var(--teal-bg)}
 #page-steps .st-chip:disabled{opacity:0.35;cursor:default;transform:none}
@@ -7525,7 +7527,7 @@ document.addEventListener('keydown', function (e) {
   };
 })();
 
-const APP_BUILD_VERSION = '2026-12-21.4';
+const APP_BUILD_VERSION = '2026-12-21.5';
 document.addEventListener('DOMContentLoaded', () => {
   const elV = document.getElementById('app-build-version');
   if(elV) elV.textContent = 'Build v' + APP_BUILD_VERSION;
@@ -7863,7 +7865,7 @@ function icon(name,size){
 /* ════════════════════════════════════════
    STATE
 ════════════════════════════════════════ */
-const S = { bmr:null, poids:null, tdee:null, range:7, activityMode:'avg', selectedGoal:'cut', stepsRange:30, dsHidden:{}, showPhaseBands:false };
+const S = { bmr:null, poids:null, tdee:null, range:7, activityMode:'avg', selectedGoal:'cut', stepsRange:30, dsHidden:progLoadDsHidden(), showPhaseBands:false };
 
 // Auto-init S.bmr / S.tdee from stored profile so dashboard shows correct values without opening BMR page
 (function _initS(){
@@ -9735,7 +9737,13 @@ function shTogglePanel(){
   }
 }
 
-function shSaveSteps(){
+/* opts.quick (ajout rapide) : l'enregistrement et le compteur sont immédiats,
+   mais les recalculs lourds (TDEE, graphique, mois, dashboard) et le toast sont
+   regroupés 700 ms après le DERNIER appui — sinon chaque tap rechargeait toute
+   la page (graphique ré-animé, onglet de période remis sur 30 j, saccades). */
+let _stHeavyTimer = null;
+function shSaveSteps(opts){
+  opts = opts || {};
   const raw = (document.getElementById('sh-steps-input')?.value||'').toString().replace(/\s/g,'');
   if(!raw){ toast('Saisis un nombre de pas avant d\'enregistrer','var(--orange)'); return; }
   const v = parseInt(raw, 10);
@@ -9743,6 +9751,17 @@ function shSaveSteps(){
   const saveDate = (typeof SP !== 'undefined' ? SP.date : null) || today();
   DB.upsertFitness({ date: saveDate, steps: v, stepsSrc:'manual' });
   if(saveDate === today()){ SC.savedToday = v; SC.count = 0; scUpdateUI(); }
+  const stepsActive = document.getElementById('page-steps')?.classList.contains('active');
+  if(stepsActive) stepsRefreshDateUI(); // compteur + puces, sans recharger la page
+  clearTimeout(_stHeavyTimer);
+  if(opts.quick){
+    _stHeavyTimer = setTimeout(()=>shAfterStepsSaved(saveDate, v), 700);
+  } else {
+    shAfterStepsSaved(saveDate, v);
+  }
+}
+function shAfterStepsSaved(saveDate, v){
+  _stHeavyTimer = null;
   recomputeAllTDEE?.();
   // Recalcul TDEE : utiliser liveCalc si BMR dispo, sinon computeTDEE direct
   if(S.bmr) { liveCalc?.(); }
@@ -9754,7 +9773,9 @@ function shSaveSteps(){
     if(dep?.tdee){ S.tdee=dep.tdee; DB.upsertFitness({date:saveDate,calories:dep.tdee}); }
     renderDashboard?.();
   }
-  if(document.getElementById('page-steps')?.classList.contains('active')){ const keepD = SP.date; loadStepsPage(); SP.date = keepD; stepsRefreshDateUI(); }
+  // Rafraîchit le graphique et le mois SANS loadStepsPage (qui remettait la date
+  // à aujourd'hui et l'onglet de période sur 30 j).
+  if(document.getElementById('page-steps')?.classList.contains('active')){ loadStepsChart(); renderStepsMonthly(); }
   const now = new Date().toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'});
   localStorage.setItem('kcalos_sh_last', saveDate===today() ? "aujourd\'hui à " + now : saveDate);
   const shp = document.getElementById('sh-panel'); if(shp) shp.style.display = 'none';
@@ -9791,9 +9812,13 @@ function stQuickAdd(n){
   const cur = stCurrentSteps(), next = Math.min(80000, cur + n);
   const inp = document.getElementById('sh-steps-input'); if (!inp) return;
   inp.value = next;
-  shSaveSteps();
-  _stUndoPrev = cur; // après shSaveSteps (qui rafraîchit l'écran et réinitialise l'annulation)
+  // L'annulation revient à la valeur d'AVANT la rafale d'ajouts rapides.
+  const undoTo = (_stUndoPrev !== null && _stHeavyTimer) ? _stUndoPrev : cur;
+  shSaveSteps({quick:true});
+  _stUndoPrev = undoTo; // après shSaveSteps (qui rafraîchit l'écran et réinitialise l'annulation)
   stUpdateUndoBtn();
+  const c = document.getElementById('sc-count');
+  if(c){ c.classList.remove('st-bump'); void c.offsetWidth; c.classList.add('st-bump'); }
 }
 function stQuickAddRef(kind){ const v = stRefValues()[kind]; if (v) stQuickAdd(v); }
 /* Bouton rouge à côté d'Enregistrer :
@@ -18396,11 +18421,24 @@ function applyDsHiddenState(ci){
   ci.update('none');
 }
 
+/* ── Courbes visibles par défaut (page Progression) ──
+   Onglet Corps : seul le Poids est affiché au départ ; Masse sèche (1),
+   Masse grasse (2) et BF % (9) sont à ajouter par l'utilisateur via la
+   légende. Son choix est mémorisé (kcalos_prog_ds_hidden). */
+function progLoadDsHidden(){
+  const saved = lsJSON('kcalos_prog_ds_hidden', null);
+  return saved || { 1:true, 2:true, 9:true };
+}
+function progSaveDsHidden(){
+  try{ localStorage.setItem('kcalos_prog_ds_hidden', JSON.stringify(S.dsHidden)); }catch(e){}
+}
+
 /* ── toggleDS pour les nouveaux canvas ── */
 function toggleDS(idx,el){
   const willHide = !el.classList.contains('off');
   el.classList.toggle('off', willHide);
   S.dsHidden[idx] = willHide;
+  progSaveDsHidden();
   // Appliquer au bon chartInst selon l\'onglet
   [chartInst, chartInstCal, chartInstAct].forEach(ci=>{
     if(ci?.data?.datasets[idx]){ ci.data.datasets[idx].hidden=willHide; ci.update('none'); }
