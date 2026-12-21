@@ -33239,6 +33239,15 @@ const OFF_MINI_DB = [
    fichier est chargé dans le même document). */
 function _searchOffMini(query) {
   if (typeof _expandSearchTerm !== 'function' || !Array.isArray(OFF_MINI_DB)) return [];
+  // Moteur commun d'index.html (index pré-normalisé + tolérance aux fautes),
+  // sinon repli sur l'ancien parcours complet ci-dessous.
+  const ranked = (typeof kcRankItems === 'function')
+    ? kcRankItems(OFF_MINI_DB, query, 20, (typeof kcHabitScorer === 'function')
+        ? (h => x => h({ product_name: x.n, brands: x.b }))(kcHabitScorer()) : null)
+    : _searchOffMiniLegacy(query);
+  return ranked.map(x => _offMiniToProduct(x));
+}
+function _searchOffMiniLegacy(query) {
   const strip = s => s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'').trim();
   const q = strip(query);
   const tokens = q.split(' ').filter(t => t.length >= 2);
@@ -33264,7 +33273,10 @@ function _searchOffMini(query) {
     .filter(Boolean)
     .sort((a, b) => b.score - a.score)
     .slice(0, 20)
-    .map(({ item: x }) => ({
+    .map(({ item }) => item);
+}
+function _offMiniToProduct(x) {
+  return ({
       product_name: x.n, brands: x.b, code: x.c,
       nutriments: {
         'energy-kcal_100g': x.k, 'proteins_100g': x.p,
@@ -33277,5 +33289,5 @@ function _searchOffMini(query) {
       serving_size:'', serving_quantity:null,
       nutriscore_grade:null, image:'',
       _src:'off-mini', _frScore:5,
-    }));
+    });
 }

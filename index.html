@@ -7527,7 +7527,7 @@ document.addEventListener('keydown', function (e) {
   };
 })();
 
-const APP_BUILD_VERSION = '2026-12-21.5';
+const APP_BUILD_VERSION = '2026-12-21.6';
 document.addEventListener('DOMContentLoaded', () => {
   const elV = document.getElementById('app-build-version');
   if(elV) elV.textContent = 'Build v' + APP_BUILD_VERSION;
@@ -11077,6 +11077,7 @@ async function aiAnalyzeMeal(){
 
   const allItems = [];
   const notes = [];
+  const histDishes = []; // un plat par photo/description, pour l'historique « Plats IA »
 
   try{
     for(let i=0; i<plats.length; i++){
@@ -11088,6 +11089,7 @@ async function aiAnalyzeMeal(){
       }catch(e){
         throw new Error((plats.length > 1 ? `Plat ${i+1} — ` : '') + e.message);
       }
+      const platStart = allItems.length;
       parsed.items.forEach(it=>{
         allItems.push({
           name: it.name || 'Aliment',
@@ -11104,8 +11106,16 @@ async function aiAnalyzeMeal(){
         });
       });
       if(parsed.note) notes.push(plats.length > 1 ? `Plat ${i+1}: ${parsed.note}` : parsed.note);
+      const platItems = allItems.slice(platStart);
+      if(platItems.length) histDishes.push({
+        name: aiDishAutoName(plat.description, platItems),
+        thumb: plat.plateThumb || '',
+        items: platItems.map(({image, ...rest}) => rest), // miniature gardée une seule fois, sur le plat
+        note: parsed.note || '',
+      });
     }
     AIPH.items = allItems;
+    aiDishesAdd(histDishes);
     aiphFinalizeAdd(notes.join(' · '));
   }catch(e){
     errEl.textContent = '❌ ' + e.message;
@@ -11173,6 +11183,150 @@ function kcPurgeOldMealThumbs(days) {
   } catch(_) { return 0; }
 }
 window.addEventListener('load', () => setTimeout(() => kcPurgeOldMealThumbs(60), 3000));
+
+/* ════════════════════════════════════════
+   HISTORIQUE DES PLATS IA (photo / description)
+   Chaque plat analysé est gardé (kcalos_ai_dishes, 40 max, plus récent en
+   premier) avec sa miniature et ses aliments détectés (valeurs pour la
+   quantité estimée). Consultable dans Recherche → Mes repas → « Plats IA » :
+   on peut le ré-ajouter au repas ouvert, avec une portion ×½ à ×2, sans
+   avoir à le transformer en repas personnalisé.
+════════════════════════════════════════ */
+const AI_DISHES_KEY = 'kcalos_ai_dishes';
+const AI_DISHES_MAX = 40;
+function aiDishesGet(){ return lsJSON(AI_DISHES_KEY, []); }
+function aiDishesSave(list){
+  list = list.slice(0, AI_DISHES_MAX);
+  try { localStorage.setItem(AI_DISHES_KEY, JSON.stringify(list)); return true; }
+  catch(e){
+    // Stockage plein : on retire les miniatures (des plus anciens aux plus récents)
+    // plutôt que de perdre l'historique.
+    for(let i = list.length - 1; i >= 0; i--){
+      if(!list[i].thumb) continue;
+      list[i] = { ...list[i], thumb:'' };
+      try { localStorage.setItem(AI_DISHES_KEY, JSON.stringify(list)); return true; } catch(_){}
+    }
+    return false;
+  }
+}
+function aiDishAutoName(description, items){
+  const d = (description||'').trim().replace(/\s+/g,' ');
+  if(d) return (d.charAt(0).toUpperCase() + d.slice(1)).slice(0, 60);
+  const names = items.map(i => i.name).filter(Boolean);
+  return (names.slice(0, 3).join(' + ') + (names.length > 3 ? '…' : '')).slice(0, 60) || 'Plat analysé';
+}
+function aiDishesAdd(dishes){
+  if(!dishes || !dishes.length) return;
+  const now = Date.now();
+  const add = dishes.map((d, i) => ({ id:'aid'+now+'_'+i, ts:now, date:AP.date, ...d }));
+  aiDishesSave([...add, ...aiDishesGet()]);
+}
+function aiDishTotals(d, factor){
+  const f = factor || 1, t = { kcal:0, prot:0, gluc:0, lip:0, grams:0 };
+  (d.items||[]).forEach(it => { t.kcal += (it.kcal||0)*f; t.prot += (it.prot||0)*f; t.gluc += (it.gluc||0)*f; t.lip += (it.lip||0)*f; t.grams += (it.grams||0)*f; });
+  return t;
+}
+function aiDishDelete(id){
+  const d = aiDishesGet().find(x => x.id === id);
+  if(!d || !confirm(`Supprimer « ${d.name} » de l'historique des plats IA ?\n\nLes repas où tu l'as déjà ajouté ne sont pas modifiés.`)) return;
+  aiDishesSave(aiDishesGet().filter(x => x.id !== id));
+  aiDishesRenderList();
+}
+function aiDishRename(id){
+  const list = aiDishesGet(), d = list.find(x => x.id === id);
+  if(!d) return;
+  const n = prompt('Nom du plat :', d.name);
+  if(!n || !n.trim()) return;
+  d.name = n.trim().replace(/[<>]/g,'').slice(0, 60);
+  aiDishesSave(list);
+  aiDishesRenderList();
+}
+function aiDishToggle(id){
+  MR.aiOpenId = MR.aiOpenId === id ? null : id;
+  aiDishesRenderList();
+}
+function aiDishSetFactor(id, f){
+  MR.aiFactor = MR.aiFactor || {};
+  MR.aiFactor[id] = f;
+  aiDishesRenderList();
+}
+function aiDishAddToMeal(id){
+  const d = aiDishesGet().find(x => x.id === id);
+  if(!d) return;
+  if(!AP.currentMeal){ toast("Ouvre un repas d'abord", 'var(--red)'); return; }
+  const f = (MR.aiFactor && MR.aiFactor[id]) || 1;
+  const r1 = v => Math.round((v||0)*f*10)/10;
+  const items = (d.items||[]).map(it => ({
+    name: it.name, brand: '',
+    grams: Math.round((it.grams||0)*f), kcal: Math.round((it.kcal||0)*f),
+    prot: r1(it.prot), gluc: r1(it.gluc), lip: r1(it.lip),
+    sucres: r1(it.sucres), fibres: r1(it.fibres), sodium: r1(it.sodium), potassium: r1(it.potassium),
+    image: d.thumb || '', _src: 'ai-photo', ts: Date.now(),
+  }));
+  items.forEach(it => saveMealItem(AP.date, AP.currentMeal, it));
+  closeSearchPanel();
+  kcRefreshMealsUI();
+  const s = items.length > 1 ? 's' : '';
+  toast(`✅ ${d.name}${f !== 1 ? ' ×'+String(f).replace('.',',') : ''} ajouté (${items.length} aliment${s})`, 'var(--teal)');
+}
+function aiDishesRenderList(){
+  const el = document.getElementById('mr-list-container');
+  if(!el) return;
+  const esc = v => String(v||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');
+  let list = aiDishesGet();
+  const all = list.length;
+  if(MR.filterText){
+    const q = _kcStrip(MR.filterText);
+    list = list.filter(d => _kcStrip(d.name).includes(q) || (d.items||[]).some(i => _kcStrip(i.name).includes(q)));
+  }
+  if(!list.length){
+    el.innerHTML = all
+      ? `<div class="mr-empty"><span style="font-size:1.5rem">🔍</span><br>Aucun plat pour ce filtre.</div>`
+      : `<div class="mr-empty"><div style="font-size:2.5rem;margin-bottom:8px">📸</div>Aucun plat analysé pour l'instant.<br><span style="font-size:0.75rem;color:var(--muted2)">Chaque plat analysé par photo (bouton IA d'un repas) sera gardé ici pour le ré-ajouter en un geste.</span></div>`;
+    return;
+  }
+  const FACTORS = [0.5, 1, 1.5, 2];
+  el.innerHTML = list.map(d => {
+    const open = MR.aiOpenId === d.id;
+    const f = (MR.aiFactor && MR.aiFactor[d.id]) || 1;
+    const t = aiDishTotals(d, f);
+    const when = d.date ? fmtDL(d.date) : '';
+    const thumb = d.thumb
+      ? `<img src="${d.thumb}" alt="" style="width:42px;height:42px;border-radius:10px;object-fit:cover;flex-shrink:0">`
+      : `<div style="width:42px;height:42px;border-radius:10px;background:var(--s2);display:flex;align-items:center;justify-content:center;font-size:1.2rem;flex-shrink:0" aria-hidden="true">📸</div>`;
+    const detail = open ? `
+      <div style="margin-top:0.6rem;border-top:1px solid var(--border);padding-top:0.55rem" onclick="event.stopPropagation()">
+        ${(d.items||[]).map(it => `<div style="display:flex;justify-content:space-between;gap:8px;font-size:0.72rem;padding:2px 0">
+          <span style="color:var(--text);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.name)} <span style="color:var(--muted2)">· ${Math.round((it.grams||0)*f)} g</span></span>
+          <span style="color:var(--muted);flex-shrink:0">${Math.round((it.kcal||0)*f)} kcal</span></div>`).join('')}
+        <div style="display:flex;align-items:center;gap:6px;margin-top:0.55rem;flex-wrap:wrap">
+          <span style="font-size:0.68rem;color:var(--muted2)">Portion</span>
+          ${FACTORS.map(x => `<button onclick="aiDishSetFactor('${d.id}',${x})" style="font-size:0.72rem;padding:3px 9px;border-radius:14px;cursor:pointer;font-family:DM Sans,sans-serif;${x===f?'background:var(--teal-bg);color:var(--teal);border:1px solid var(--teal-d)':'background:none;color:var(--muted);border:1px solid var(--border2)'}">×${String(x).replace('.',',')}</button>`).join('')}
+        </div>
+        <div style="display:flex;gap:8px;margin-top:0.6rem">
+          <button onclick="aiDishAddToMeal('${d.id}')" style="flex:1;background:linear-gradient(135deg,#1ab89c,#12957e);color:#fff;border:none;border-radius:30px;padding:0.55rem;font-family:DM Sans,sans-serif;font-size:0.78rem;font-weight:600;cursor:pointer">+ Ajouter au repas</button>
+          <button onclick="aiDishRename('${d.id}')" class="mr-icon-btn edit" title="Renommer" aria-label="Renommer ce plat"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M11 2l3 3-8.5 8.5H2v-3z"/></svg></button>
+          <button onclick="aiDishDelete('${d.id}')" class="mr-icon-btn del" title="Supprimer" aria-label="Supprimer ce plat de l'historique"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="4.5" x2="13" y2="4.5"/><path d="M5.5 4.5V3.5h5v1"/><path d="M5.5 4.5l.5 9h4l.5-9"/></svg></button>
+        </div>
+      </div>` : '';
+    return `<div class="mr-card" onclick="aiDishToggle('${d.id}')" role="button" tabindex="0" aria-expanded="${open}" aria-label="${esc(d.name)}">
+      <div style="display:flex;align-items:center;gap:0.7rem">
+        ${thumb}
+        <div style="flex:1;min-width:0">
+          <div class="mr-card-name" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(d.name)}</div>
+          <div class="mr-card-macros-inline">
+            <b>${Math.round(t.kcal)}</b><span class="mmi-unit">kcal</span>
+            <span class="mmi-sep">·</span>
+            <span class="mmi-p">${Math.round(t.prot)}P</span>
+            <span class="mmi-g">${Math.round(t.gluc)}G</span>
+            <span class="mmi-l">${Math.round(t.lip)}L</span>
+            ${when ? `<span class="mmi-sep">·</span><span style="color:var(--muted2)">${when}</span>` : ''}
+          </div>
+        </div>
+      </div>${detail}
+    </div>`;
+  }).join('');
+}
 
 async function aiphFinalizeAdd(note){
   // Ajoute directement les aliments détectés par l'IA au repas courant, sans écran de validation
@@ -14902,35 +15056,96 @@ function _expandSearchTerm(token) {
   return [...terms];
 }
 
-function _searchCiqual(query) {
-  const strip = s => s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'').trim();
-  const q = strip(query);
+/* ════════════════════════════════════════
+   MOTEUR DE RECHERCHE LOCAL (CIQUAL + off-mini.js)
+   - Index : les noms sont normalisés (minuscules, sans accents) UNE fois par
+     base, au 1er appel, au lieu de l'être pour chaque produit à chaque frappe.
+   - Variantes (synonymes, pluriels) calculées une fois par requête.
+   - Score identique à l'ancien (_searchCiqual) : mot tapé > synonyme,
+     bonus "commence par" / "exact" / "tous les mots trouvés".
+   - Fautes de frappe : si la recherche exacte trouve moins de 5 résultats,
+     2e passe tolérante (1 lettre d'écart dès 4 lettres, 2 dès 8 lettres, y
+     compris sur un mot en cours de frappe). Tous les mots doivent alors être
+     trouvés, pour ne pas noyer les résultats.
+════════════════════════════════════════ */
+const _kcSearchIdx = new WeakMap();
+function _kcStrip(s){ return (s||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim(); }
+function _kcGetSearchIndex(list){
+  let idx = _kcSearchIdx.get(list);
+  if(!idx){
+    idx = list.map(item => {
+      const name = _kcStrip(item.n);
+      return { item, name, words: name.split(/[^a-z0-9]+/).filter(Boolean) };
+    });
+    _kcSearchIdx.set(list, idx);
+  }
+  return idx;
+}
+// Distance d'édition bornée (abandonne dès que > max) — sert à la tolérance aux fautes.
+function _kcLev(a, b, max){
+  if(Math.abs(a.length - b.length) > max) return max + 1;
+  let prev = Array.from({length: b.length + 1}, (_, j) => j);
+  for(let i = 1; i <= a.length; i++){
+    const cur = [i]; let rowMin = i;
+    for(let j = 1; j <= b.length; j++){
+      cur[j] = Math.min(prev[j] + 1, cur[j-1] + 1, prev[j-1] + (a[i-1] === b[j-1] ? 0 : 1));
+      if(cur[j] < rowMin) rowMin = cur[j];
+    }
+    if(rowMin > max) return max + 1;
+    prev = cur;
+  }
+  return prev[b.length];
+}
+function _kcFuzzyWordHit(token, words){
+  if(token.length < 4) return false;
+  const max = token.length >= 8 ? 2 : 1;
+  return words.some(w =>
+    _kcLev(token, w, max) <= max ||
+    (w.length > token.length && _kcLev(token, w.slice(0, token.length), max) <= max)); // mot en cours de frappe
+}
+function kcRankItems(list, query, limit, bonus){
+  const q = _kcStrip(query);
   const tokens = q.split(' ').filter(t => t.length >= 2);
-  if (!tokens.length) return [];
-  return CIQUAL_DB
-    .map(item => {
-      const name = strip(item.n);
-      let score = 0, matched = 0;
-      tokens.forEach(t => {
-        const variants = _expandSearchTerm(t);
-        const hit = variants.find(v => name.includes(v));
-        if (hit) {
-          // légère pénalité si le match vient d'un synonyme plutôt que du
-          // mot tapé lui-même, pour garder les correspondances directes en tête
-          score += t.length * (hit === t ? 2 : 1.5);
-          matched++;
-        }
-      });
-      if (!matched) return null;
-      if (name.startsWith(q)) score += 20;
-      if (name === q)         score += 30;
-      if (matched === tokens.length) score += 10;
-      return { item, score };
-    })
-    .filter(Boolean)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 10)
-    .map(({ item: x }) => ({
+  if(!tokens.length || !Array.isArray(list)) return [];
+  const idx = _kcGetSearchIndex(list);
+  const tv = tokens.map(t => ({ t, v: _expandSearchTerm(t) }));
+  const scoreOf = (e, fuzzy) => {
+    let score = 0, matched = 0;
+    for(const {t, v} of tv){
+      const hit = v.find(x => e.name.includes(x));
+      if(hit){
+        // légère pénalité si le match vient d'un synonyme plutôt que du mot tapé
+        score += t.length * (hit === t ? 2 : 1.5); matched++;
+      } else if(fuzzy && _kcFuzzyWordHit(t, e.words)){
+        score += t.length; matched++;
+      }
+    }
+    if(!matched || (fuzzy && matched < tokens.length)) return null;
+    if(e.name.startsWith(q)) score += 20;
+    if(e.name === q)         score += 30;
+    if(matched === tokens.length) score += 10;
+    return score;
+  };
+  // bonus(item) : points ajoutés aux aliments habituels (cf kcHabitScorer), dès ce
+  // classement — sinon un aliment habituel pouvait être coupé par la limite avant le tri final.
+  const plus = typeof bonus === 'function' ? bonus : () => 0;
+  let out = [];
+  for(const e of idx){ const sc = scoreOf(e, false); if(sc !== null) out.push({ item: e.item, score: sc + plus(e.item) }); }
+  if(out.length < 5){
+    const seen = new Set(out.map(o => o.item));
+    for(const e of idx){
+      if(seen.has(e.item)) continue;
+      const sc = scoreOf(e, true);
+      if(sc !== null) out.push({ item: e.item, score: sc - 5 + plus(e.item) }); // un résultat exact reste devant
+    }
+  }
+  return out.sort((a, b) => b.score - a.score).slice(0, limit).map(o => o.item);
+}
+
+function _searchCiqual(query) {
+  const habit = kcHabitScorer();
+  return kcRankItems(CIQUAL_DB, query, 10, x => habit({ product_name: x.n, brands: 'CIQUAL / ANSES' }))
+    .map(x => ({
       product_name: x.n, brands: 'CIQUAL / ANSES',
       nutriments: {
         'energy-kcal_100g': x.k, 'proteins_100g': x.p,
@@ -15696,11 +15911,15 @@ async function searchFood(query) {
     // Tri multi-critères : pertinence textuelle > France > données complètes
     const _queryLow = (queryFinal||queryOrig).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim();
     const _tokens   = _queryLow.split(' ').filter(t=>t.length>=2);
+    const _queryTyped = _kcStrip(queryOrig);
     const _textScore = p => {
       const nm = (p.product_name||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim();
       const br = (p.brands||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim();
       let s = 0;
-      if (nm === _queryLow)               s += 100; // correspondance exacte
+      // Ce que l'utilisateur a TAPÉ compte aussi (avant réécriture par synonyme,
+      // ex : « skyr » → « skyr nature ») : un produit nommé exactement « Skyr »
+      // ne doit pas passer derrière à cause du synonyme.
+      if (nm === _queryLow || nm === _queryTyped) s += 100; // correspondance exacte
       else if (nm.startsWith(_queryLow))  s += 60;  // commence par la query
       else if (nm.includes(_queryLow))    s += 40;  // contient la query entière
       _tokens.forEach(t => {
@@ -15709,13 +15928,14 @@ async function searchFood(query) {
       });
       return s;
     };
+    const _habit = kcHabitScorer();
     allProducts.sort((a, b) => {
-      const sa = _textScore(a)
+      const sa = _textScore(a) + _habit(a)
         + (a._frScore || 0) * 2
         + (a.nutriments?.['energy-kcal_100g'] > 0 ? 4 : 0)
         + (a.nutriments?.['proteins_100g']    > 0 ? 1 : 0)
         + (a._src === 'off-fr' ? 1 : 0);
-      const sb = _textScore(b)
+      const sb = _textScore(b) + _habit(b)
         + (b._frScore || 0) * 2
         + (b.nutriments?.['energy-kcal_100g'] > 0 ? 4 : 0)
         + (b.nutriments?.['proteins_100g']    > 0 ? 1 : 0)
@@ -15742,6 +15962,53 @@ async function searchFood(query) {
       _showNoResultWithSuggestions(queryOrig, resultsEl);
     }
   }
+}
+
+/* ── Aliments habituels en tête des résultats ──
+   Bonus ajouté au score de tri : favori +80, récent +60 (dégressif selon le
+   rang, mini +20), et fréquence dans les repas des 90 derniers jours (+10 par
+   fois, plafonné à 60). Volontairement fort : un aliment habituel doit passer
+   devant une correspondance de nom exacte (ex : « skyr » est réécrit en
+   « skyr nature » par _applySynonyms, le skyr habituel doit quand même sortir 1er). Clé = nom + marque normalisés ; un aliment habituel sans
+   marque connue matche par le nom seul. Ne s'applique qu'aux résultats déjà
+   trouvés par la recherche (ne fait jamais apparaître un aliment hors sujet). */
+function _kcHabitKey(name, brand){
+  return _kcStrip(name) + '|' + _kcStrip((brand||'').split(',')[0]);
+}
+function kcHabitScorer(){
+  const byKey = new Map();
+  const add = (name, brand, pts) => {
+    if(!name) return;
+    const k = _kcHabitKey(name, brand);
+    byKey.set(k, (byKey.get(k) || 0) + pts);
+  };
+  getFavs().forEach(f => add(f.name, f.brand, 80));
+  getRecents().forEach((r, i) => add(r.name, r.brand, Math.max(20, 60 - i * 2)));
+  try{
+    const meals = kcReadOnlyJSON('kcalos_meals', {});
+    const lim = new Date(); lim.setDate(lim.getDate() - 90);
+    const cutoff = toLocalDateStr(lim);
+    const cnt = new Map();
+    Object.keys(meals).forEach(d => {
+      if(d < cutoff) return;
+      Object.values(meals[d] || {}).forEach(items => (items || []).forEach(it => {
+        if(!it || !it.name) return;
+        const k = it.name + '\u0000' + (it.brand || '');
+        cnt.set(k, (cnt.get(k) || 0) + 1);
+      }));
+    });
+    cnt.forEach((c, k) => { const [n, b] = k.split('\u0000'); add(n, b, Math.min(60, c * 10)); });
+  }catch(e){}
+  if(!byKey.size) return () => 0;
+  return p => {
+    const name = p.product_name || '', brand = p.brands || '';
+    const exact = byKey.get(_kcHabitKey(name, brand));
+    if(exact) return exact;
+    // Aliment habituel enregistré sans marque (ou produit sans marque) : match par le nom seul
+    const n = _kcStrip(name);
+    if(!_kcStrip(brand) || byKey.has(n + '|')) return byKey.get(n + '|') || 0;
+    return 0;
+  };
 }
 
 /* ── Open Food Facts indisponible (503 / réseau) → message dédié, différent de "pas trouvé" ── */
@@ -15789,7 +16056,7 @@ function _showNoResultWithSuggestions(query, el) {
   </div>`;
   if (favs.length || rec.length) {
     html += `<div class="search-list-heading">Mes aliments récents</div>`;
-    const combined = [...favs.slice(0,3), ...rec.filter(r=>!favs.some(f=>f.name===r.name)).slice(0,6)];
+    const combined = [...favs.slice(0,3), ...rec.filter(r=>!favs.some(f=>_kcSameFood(f, r))).slice(0,6)];
     html += combined.map(f => _foodItemHtml(f, false)).join('');
   }
   el.innerHTML = html;
@@ -15854,6 +16121,18 @@ function _hydrateOffMiniThumbs(list) {
 }
 
 /* ── Rendu des résultats de recherche ── */
+/* kcal incohérentes avec les macros (écart > 35 %, hors très petites valeurs) :
+   signale une donnée probablement mal saisie dans la base (cf. off-mini). */
+function _kcKcalSuspect(kcal, f){
+  // CIQUAL (référence ANSES) et aliments perso : pas de signalement. Les
+  // boissons alcoolisées (alcool = 7 kcal/g, absent des macros) restent
+  // sous le seuil calc < 40 pour les vins/bières/spiritueux.
+  if(f._src === 'ciqual' || f._src === 'custom') return false;
+  const calc = (f.prot||0)*4 + (f.gluc||0)*4 + (f.lip||0)*9;
+  if(!kcal || calc < 40) return false;
+  const r = kcal / calc;
+  return r < 0.65 || r > 1.35;
+}
 function renderSearchResults(products) {
   const el = document.getElementById('search-results');
   if (!el) return;
@@ -15873,7 +16152,11 @@ function renderSearchResults(products) {
   const SRC_LABEL = p => {
     if (p._src === 'custom') return { txt:'Perso', col:'var(--teal)', title:'Aliment personnel — créé par toi' };
     if (p._src === 'ciqual') return { txt:'CIQUAL', col:'var(--lime)', title:'Base ANSES/CIQUAL — référence France' };
-    if (p._src === 'off-mini') return { txt:'Hors-ligne', col:'#c98a2e', title:'Snapshot local de secours (Open Food Facts) — Open Food Facts était indisponible, données figées à un instant donné' };
+    if (p._src === 'off-mini') {
+      if (p.brands === 'maison')    return { txt:'Maison',    col:'#e8a04a', title:'Plat fait maison — valeurs estimées pour une recette type' };
+      if (p.brands === 'générique') return { txt:'Générique', col:'#9aa4b8', title:'Aliment courant, toutes marques — valeurs moyennes' };
+      return { txt:'Marque', col:'#c98a2e', title:'Produit de marque — base locale issue d\'Open Food Facts (données figées à leur date)' };
+    }
     if ((p._frScore||0) >= 3 || p._src === 'off-fr') return { txt:'🇫🇷', col:'#4db8e8', title:'Open Food Facts · France' };
     return { txt:'OFF', col:'#7a8499', title:'Open Food Facts · mondial' };
   };
@@ -15923,8 +16206,9 @@ function renderSearchResults(products) {
     }
     const nsBadge = _nsBadgeHtml(nsGrade, nsEstimated);
 
-    const srcBadge = `<span style="font-size:0.62rem;padding:1px 5px;border-radius:8px;border:1px solid rgba(255,255,255,0.1);color:${src.col};background:rgba(255,255,255,0.05);flex-shrink:0;white-space:nowrap" title="${src.title}">${src.txt}</span>`;
-    const isFavFlg = getFavs().some(f => f.name === nm);
+    const srcBadge = `<span style="font-size:0.62rem;padding:1px 5px;border-radius:8px;border:1px solid rgba(255,255,255,0.1);color:${src.col};background:rgba(255,255,255,0.05);flex-shrink:0;white-space:nowrap" title="${src.title}">${src.txt}</span>`
+      + (_kcKcalSuspect(kcal, prodObj) ? `<span style="font-size:0.62rem;padding:1px 5px;border-radius:8px;border:1px solid rgba(255,159,67,0.35);color:var(--orange);background:rgba(255,159,67,0.08);flex-shrink:0;white-space:nowrap" title="Les kcal ne correspondent pas aux macros (P×4 + G×4 + L×9 ≈ ${Math.round(prodObj.prot*4+prodObj.gluc*4+prodObj.lip*9)} kcal) : une des deux valeurs est sûrement mal saisie dans la base. Vérifie l'étiquette ou scanne le code-barres.">⚠ kcal ?</span>` : '');
+    const isFavFlg = getFavs().some(f => _kcSameFood(f, { name:nm, brand:br }));
     if (p._src === 'off-mini' && !prodObj.image && p.code) {
       offMiniToHydrate.push({ pid, code: p.code });
     }
@@ -19967,9 +20251,16 @@ function setFavs(d)   { localStorage.setItem(FOOD_FAV_KEY, JSON.stringify(d)); }
 function getRecents() { return lsJSON(FOOD_RECENT_KEY,[]); }
 function setRecents(d){ localStorage.setItem(FOOD_RECENT_KEY, JSON.stringify(d)); }
 
+/* Même aliment = même nom ET même marque (normalisés). Avant, seul le nom
+   comptait : un « Skyr » Lidl et un « Skyr » Carrefour s'écrasaient dans les
+   récents, et on pouvait re-sélectionner le mauvais (autres macros). */
+function _kcSameFood(a, b){
+  return _kcHabitKey(a?.name, a?.brand) === _kcHabitKey(b?.name, b?.brand);
+}
 function addToRecents(item){
   let rec = getRecents();
-  rec = rec.filter(r => r.name !== item.name);
+  const newBrand = (AP.selectedFood ? AP.selectedFood.brand : item.brand) || '';
+  rec = rec.filter(r => !_kcSameFood(r, { name:item.name, brand:newBrand }));
   // Stocker les valeurs par 100g (depuis AP.selectedFood) pour pouvoir re-sélectionner correctement
   const f = AP.selectedFood;
   const entry = f
@@ -20014,7 +20305,7 @@ function isFav(name){ return getFavs().some(f => f.name === name); }
 function toggleFavFromSearch(productData, btn) {
   const f = productData;
   let favs = getFavs();
-  const existing = favs.findIndex(x => x.name === f.name);
+  const existing = favs.findIndex(x => _kcSameFood(x, f));
   if (existing >= 0) {
     favs.splice(existing, 1);
     if(btn){ btn.textContent='☆'; btn.style.color='var(--muted2)'; btn.title='Ajouter aux favoris'; btn.setAttribute('aria-label','Ajouter aux favoris'); }
@@ -25348,7 +25639,7 @@ const MR = {
   useDetailIngredients: [],   // copie de travail des ingrédients (modifiable sans jamais toucher le template)
   useDetailFromPrevMeal: false, // true si l'écran "Adapter ce repas" a été ouvert depuis la suggestion "repas précédent" (pas un template)
   ingSearchTarget: 'edit',    // 'edit' (template MR.editIngredients) | 'usedetail' (copie de travail MR.useDetailIngredients)
-  subTab: 'repas',            // 'repas' | 'aliments' — switch dans l\'onglet "Mes repas"
+  subTab: 'repas',            // 'repas' | 'aliments' | 'ia' — switch dans l\'onglet "Mes repas"
 };
 
 // ── Category labels ──
@@ -25419,7 +25710,8 @@ function mrCardHtml(t){
 
 function mrFilterList(val){
   MR.filterText = val;
-  if(MR.subTab === 'repas') mrRenderList(); else caRenderList();
+  if(MR.subTab === 'ia') aiDishesRenderList();
+  else if(MR.subTab === 'repas') mrRenderList(); else caRenderList();
 }
 // ── Create / Edit ──
 function mrOpenCreate(){
@@ -25932,14 +26224,16 @@ function mrRenderSearchResults(){
   const el = document.getElementById('search-results');
   if(!el) return;
   const isRepas = MR.subTab === 'repas';
+  const isIa = MR.subTab === 'ia';
   el.innerHTML = `
     <div style="padding:0.75rem 0 0.6rem;">
       <div class="mode-switch" style="width:100%">
-        <div class="mode-btn${isRepas?' active':''}" style="flex:1;text-align:center" onclick="mrSetSubTab('repas')">🍽️ Mes repas</div>
-        <div class="mode-btn${isRepas?'':' active'}" style="flex:1;text-align:center" onclick="mrSetSubTab('aliments')">✏️ Mes aliments</div>
+        <div class="mode-btn${isRepas?' active':''}" style="flex:1;text-align:center" onclick="mrSetSubTab('repas')">🍽️ Repas</div>
+        <div class="mode-btn${MR.subTab==='aliments'?' active':''}" style="flex:1;text-align:center" onclick="mrSetSubTab('aliments')">✏️ Aliments</div>
+        <div class="mode-btn${isIa?' active':''}" style="flex:1;text-align:center" onclick="mrSetSubTab('ia')">📸 Plats IA</div>
       </div>
       <div style="display:flex;gap:8px">
-        ${isRepas ? `
+        ${isIa ? `<div style="flex:1;font-size:0.7rem;color:var(--muted2);line-height:1.45;text-align:center">Tes plats analysés par photo. Touche un plat pour choisir la portion et l'ajouter.</div>` : isRepas ? `
         <button onclick="mrOpenCreate()" style="flex:1;display:flex;align-items:center;justify-content:center;gap:5px;background:linear-gradient(135deg,#1ab89c,#12957e);color:#fff;border:none;border-radius:30px;padding:0.5rem 0.6rem;font-family:DM Sans,sans-serif;font-size:0.74rem;font-weight:600;cursor:pointer;box-shadow:0 3px 10px rgba(26,184,156,0.3);-webkit-tap-highlight-color:transparent;white-space:nowrap">
           <span style="font-size:1rem;line-height:1">+</span> Nouveau repas
         </button>` : `
@@ -25950,13 +26244,13 @@ function mrRenderSearchResults(){
     </div>
     <div style="position:relative;margin-bottom:0.75rem">
       <div style="position:absolute;left:10px;top:50%;transform:translateY(-50%);pointer-events:none;color:var(--muted2)"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="7" cy="7" r="4.5"/><line x1="10.5" y1="10.5" x2="13.5" y2="13.5"/></svg></div>
-      <input type="text" id="mr-filter-input" placeholder="${isRepas?'Filtrer mes repas…':'Filtrer mes aliments…'}" oninput="mrFilterList(this.value)"
+      <input type="text" id="mr-filter-input" placeholder="${isIa?'Filtrer mes plats IA…':isRepas?'Filtrer mes repas…':'Filtrer mes aliments…'}" oninput="mrFilterList(this.value)"
         style="width:100%;padding:0.6rem 0.85rem 0.6rem 2.2rem;background:var(--s2);border:1.5px solid var(--border2);border-radius:12px;color:var(--text);font-family:DM Sans,sans-serif;font-size:0.88rem;outline:none;box-sizing:border-box">
     </div>
     <div id="mr-list-container"></div>
   `;
   MR.filterText = '';
-  if(isRepas) mrRenderList(); else caRenderList();
+  if(isIa) aiDishesRenderList(); else if(isRepas) mrRenderList(); else caRenderList();
 }
 
 function mrSetSubTab(tab){
@@ -31722,7 +32016,7 @@ else setTimeout(slInit,200);
     'kcalos_widgets_config','kcalos_widgets_order','kcalos_widgets_sizes',
     'kcalos_eau_goal','kcalos_theme',
     'kcalos_food_custom','kcalos_food_last_qty',
-    'kcalos_wo_deleted_exos','kcalos_wo_paused',
+    'kcalos_wo_deleted_exos','kcalos_wo_paused','kcalos_ai_dishes',
     'kcalos_rest_timer_enabled','kcalos_rest_timer_duration'
   ];
 
