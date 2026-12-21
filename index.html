@@ -7525,7 +7525,7 @@ document.addEventListener('keydown', function (e) {
   };
 })();
 
-const APP_BUILD_VERSION = '2026-11-17.2';
+const APP_BUILD_VERSION = '2026-12-21.4';
 document.addEventListener('DOMContentLoaded', () => {
   const elV = document.getElementById('app-build-version');
   if(elV) elV.textContent = 'Build v' + APP_BUILD_VERSION;
@@ -10714,7 +10714,7 @@ function mrOpenUseDetailFromPrevMeal(prev) {
     mrudPicker.value = MR.useDetailPrevDate || AP.date;
     const maxD = new Date(AP.date + 'T00:00:00');
     maxD.setDate(maxD.getDate() - 1);
-    mrudPicker.max = maxD.toISOString().slice(0, 10);
+    mrudPicker.max = toLocalDateStr(maxD);
   }
   document.getElementById('mr-use-detail-panel')?.classList.add('open');
   kcLockScroll();
@@ -10731,7 +10731,7 @@ function mrudTitleTap() {
   // On ne propose que des jours strictement antérieurs au jour du journal en cours.
   const maxD = new Date(AP.date + 'T00:00:00');
   maxD.setDate(maxD.getDate() - 1);
-  picker.max = maxD.toISOString().slice(0, 10);
+  picker.max = toLocalDateStr(maxD);
   picker.showPicker ? picker.showPicker() : picker.click();
 }
 
@@ -18579,8 +18579,47 @@ function updateAccountBubble(){
 let dbWeekChartInst = null;
 
 /* Helper: get apport for a date from meals or food DB */
+/* Lecture du localStorage en LECTURE SEULE, mise en cache tant que le contenu
+   brut de la clé ne change pas (comparaison de la chaîne, donc jamais périmé).
+   Évite de re-décoder kcalos_meals (~2 Mo) / kcalos_fitness / kcalos_food pour
+   CHAQUE jour des balances (7j, 30j, période, Bilan).
+   ⚠️ Ne JAMAIS modifier l'objet renvoyé : il est partagé. Pour écrire, utiliser lsJSON. */
+// Cache créé à la 1re utilisation (pas de `const` au niveau du script : ces
+// fonctions sont appelées pendant l'init, avant que la ligne soit atteinte).
+function kcROStore(){ return window.__kcROCache || (window.__kcROCache = {}); }
+function kcReadOnlyJSON(key, fallback){
+  const _kcROCache = kcROStore();
+  let raw = null;
+  try{ raw = localStorage.getItem(key); }catch(e){}
+  const c = _kcROCache[key];
+  if(c && c.raw === raw) return c.val;
+  const val = lsJSON(key, fallback);
+  _kcROCache[key] = { raw, val, derived:{} };
+  return val;
+}
+/* Valeur dérivée (ex: liste triée) d'une clé, recalculée seulement si la clé change. */
+function kcDerived(key, fallback, name, build){
+  const val = kcReadOnlyJSON(key, fallback);
+  const d = kcROStore()[key].derived;
+  if(!(name in d)) d[name] = build(val);
+  return d[name];
+}
+/* Poids connu à une date : pesée du jour, sinon dernière pesée avant, sinon la
+   première pesée après (date antérieure à toute pesée), sinon null. */
+function kcWeightAt(dateStr){
+  const list = kcDerived('kcalos_fitness', [], 'weightsAsc', fit =>
+    fit.filter(f=>f && f.date && parseFloat(f.poids)>0)
+       .map(f=>({date:f.date, poids:parseFloat(f.poids)}))
+       .sort((a,b)=>a.date.localeCompare(b.date)));
+  if(!list.length) return null;
+  let best = null;
+  for(const w of list){ if(w.date<=dateStr) best = w; else break; }
+  return (best || list[0]).poids;
+}
+
 function getDayApport(ds, food){
-  const dm = (typeof getMealsForDate==='function') ? getMealsForDate(ds) : {};
+  const allMeals = kcReadOnlyJSON('kcalos_meals', {});
+  const dm = allMeals[ds] || {};
   let kcal=0, prot=0, gluc=0, lip=0;
   if(dm && Object.keys(dm).length){
     Object.values(dm).forEach(items=>(items||[]).forEach(it=>{
@@ -18629,7 +18668,7 @@ function computeBalanceDayDetail(ds, fitness, food, profile, excluded, forced){
   // enregistrée peut dater d'avant la saisie des repas et donc avoir un TEF à 0.
   // On ne se rabat sur la valeur stockée qu'en dernier recours (calcul impossible,
   // ex: profil incomplet).
-  const comp = computeTDEE(fitD||null, dayA.kcal, profile, fitD?.steps||0);
+  const comp = computeTDEE(fitD||{date:ds}, dayA.kcal, profile, fitD?.steps||0);
   let dayDep = comp?.tdee || fitD?.calories || 0;
   const hasFood = dayA.kcal > 0;
   const hasDep  = dayDep > 0;
@@ -18666,7 +18705,14 @@ function computeBalanceDetailForDates(dates, fitness, food, profile){
   const includedDepenses = includedDays.map(d=>d.depenseKcal);
   const avgApport = includedApports.length ? includedApports.reduce((a,b)=>a+b,0)/includedApports.length : null;
   const avgDepense = includedDepenses.length ? includedDepenses.reduce((a,b)=>a+b,0)/includedDepenses.length : null;
-  return { days, includedBalances, avg, avgApport, avgDepense };
+  // Cumul : somme des SEULS jours inclus — un jour exclu / sans données
+  // n'entre pas dans le calcul (choix utilisateur).
+  const cumBalance = includedBalances.reduce((a,b)=>a+b,0);
+  return { days, includedBalances, avg, avgApport, avgDepense, cumBalance };
+}
+/* Contribution d'un jour au CUMUL : sa balance s'il est inclus, rien sinon. */
+function balanceDayForCumul(d){
+  return d.included ? d.balance : 0;
 }
 
 /* Convertit un objet Date en chaîne AAAA-MM-JJ en heure LOCALE (pas UTC) —
@@ -18859,7 +18905,7 @@ function computeDietWeightPrediction(balDietDetail, fitness){
   const nowWeight = getLastWeightOnOrBefore(fitness, lastCountedDate);
   if(startWeight===null || nowWeight===null) return null;
 
-  const cumBalance = balDietDetail.includedBalances.reduce((s,b)=>s+b, 0);
+  const cumBalance = balDietDetail.cumBalance;
   const predictedDeltaKg = cumBalance / 7700; // ≈7700 kcal par kg de masse grasse (approximation standard)
   const actualDeltaKg = nowWeight - startWeight;
   return {
@@ -18879,7 +18925,7 @@ function computeWeightPredictionForPeriod(balDetail, fitness, endDate){
   const startWeight = getLastWeightOnOrBefore(fitness, balDetail.startDate);
   const endWeight = getLastWeightOnOrBefore(fitness, endDate);
   if(startWeight===null || endWeight===null) return null;
-  const cumBalance = balDetail.includedBalances.reduce((s,b)=>s+b, 0);
+  const cumBalance = balDetail.cumBalance;
   const predictedDeltaKg = cumBalance / 7700;
   const actualDeltaKg = endWeight - startWeight;
   return { startWeight, endWeight, predictedDeltaKg, actualDeltaKg, diffKg: actualDeltaKg - predictedDeltaKg, days: balDetail.days.length };
@@ -18888,18 +18934,23 @@ function computeWeightPredictionForPeriod(balDetail, fitness, endDate){
 
 /* Helper: compute TDEE components for a day */
 function computeTDEE(fitEntry, apportKcal, profile, manualSteps){
-  const sorted = DB.getFitness().slice().sort((a,b)=>b.date.localeCompare(a.date));
-  const pw  = fitEntry?.poids || sorted.find(d=>d.poids)?.poids || 70;
+  // Date du jour calculé : sert au poids (BMR/NEAT) et aux macros (TEF).
+  // Ne jamais retomber sur today() pour un jour passé (cf appelants : {date}).
+  const dateKey = fitEntry?.date || today();
+  // Poids À CETTE DATE (et non la dernière pesée) : la dépense d'un jour passé
+  // ne doit pas changer rétroactivement quand le poids évolue ensuite.
+  const pw  = parseFloat(fitEntry?.poids) || kcWeightAt(dateKey) || parseFloat(profile.poids) || 70;
   const ht  = parseFloat(profile.taille||'175');
   const ag  = parseFloat(profile.age||'30');
   const sx  = profile.sexe || 'homme';
 
-  // BMR : seule composante toujours calculée (formule Mifflin-St Jeor)
-  // C\'est une constante physiologique, pas une estimation d\'activité
-  let bmr = S.bmr;
-  if(!bmr && ht && ag && pw){
+  // BMR (Mifflin-St Jeor) calculé avec le poids du jour si le profil est
+  // renseigné ; sinon repli sur le BMR global S.bmr (ancien comportement).
+  let bmr = null;
+  if(profile.taille && profile.age && ht && ag && pw){
     bmr = sx==='homme' ? 10*pw+6.25*ht-5*ag+5 : 10*pw+6.25*ht-5*ag-161;
   }
+  if(!bmr) bmr = S.bmr;
   if(!bmr) return null;
 
   // EAT : UNIQUEMENT données réelles (séances loguées ou Samsung Health)
@@ -18933,8 +18984,9 @@ function computeTDEE(fitEntry, apportKcal, profile, manualSteps){
   // TEF : UNIQUEMENT depuis l\'apport réel saisi
   let tef = 0, tefDesc = 'Aucun apport saisi';
   if(apportKcal > 0){
-    const dateKey = fitEntry?.date || today();
-    const dayFood = DB.getFood().find(f=>f.date===dateKey);
+    // Macros du jour : repas (kcalos_meals) en priorité, sinon ancien kcalos_food
+    // — même source que l'apport (getDayApport).
+    const dayFood = getDayApport(dateKey, kcReadOnlyJSON('kcalos_food', []));
     if(dayFood && (dayFood.prot||dayFood.gluc||dayFood.lip)){
       tef = Math.round((dayFood.prot||0)*4*0.25 + (dayFood.gluc||0)*4*0.08 + (dayFood.lip||0)*9*0.03);
       tefDesc = `P${(dayFood.prot||0)|0}g · G${(dayFood.gluc||0)|0}g · L${(dayFood.lip||0)|0}g`;
@@ -19616,11 +19668,14 @@ function renderBalDietSparkline(detail){
   if(!detail.startDate || !detail.days.length){ el.innerHTML=''; return; }
 
   const MAX_DAYS = 60;
-  const days = detail.days.length > MAX_DAYS ? detail.days.slice(-MAX_DAYS) : detail.days;
-
+  // Cumul calculé sur TOUTE la période (depuis le début de la phase), puis seuls
+  // les 60 derniers points sont tracés : le chiffre « Cumul sur la période »
+  // reste le vrai total, même sur une longue phase.
   let cum = 0;
-  const points = days.map(d=>{ if(d.included) cum += d.balance; return cum; });
-  const finalCum = points[points.length-1] || 0;
+  const allPoints = detail.days.map(d=>{ cum += balanceDayForCumul(d); return cum; });
+  const days = detail.days.slice(-MAX_DAYS);
+  const points = allPoints.slice(-MAX_DAYS);
+  const finalCum = allPoints[allPoints.length-1] || 0;
   const maxAbs = Math.max(500, ...points.map(v=>Math.abs(v)));
 
   const W = 100, H = 40, midY = H/2;
@@ -20912,7 +20967,7 @@ function computeDietWeightTrajectory(balDietDetail, fitness, pred){
   let cum = 0;
   const lastIdx = balDietDetail.days.length - 1;
   const predicted = balDietDetail.days.map(d=>{
-    if(d.included) cum += d.balance;
+    cum += balanceDayForCumul(d);
     return { date:d.date, label:fmtDL(d.date), predictedWeight:+(startWeight + cum/7700).toFixed(2) };
   });
   // 1er et dernier point alignés sur les valeurs lissées (±3j, cf getWeightNear)
@@ -21044,7 +21099,7 @@ function renderBalDietWeightDetail(pred, balDietDetail){
     ${row('Jours exploitables', balDietDetail.includedBalances.length+' / '+balDietDetail.days.length)}
     <div style="height:1px;background:var(--border2);margin:0.6rem 0"></div>
     <div style="font-size:0.68rem;color:var(--muted2);line-height:1.6">
-      Poids attendu(jour) = poids de départ + (Σ balance des jours pris en compte jusqu'à ce jour) ÷ 7700<br>
+      Poids attendu(jour) = poids de départ + (Σ balance des jours pris en compte jusqu'à ce jour) ÷ 7700 — les jours exclus ne comptent pas<br>
       <span style="color:var(--text)">Le même principe que "Projection semaine", mais rejoué a posteriori jour par jour avec la balance réellement enregistrée sur toute la phase, au lieu de projeter le futur depuis la moyenne des 7 derniers jours.</span>
     </div>
     <div style="font-size:0.65rem;color:var(--muted2);margin-top:0.5rem;line-height:1.5">Estimation théorique basée sur le principe 7700 kcal ≈ 1 kg de masse. Écarts fréquents : rétention d'eau, hydratation, cycle digestif, sodium, précision des estimations caloriques — ne remplace pas une tendance sur plusieurs semaines.</div>
@@ -23050,11 +23105,52 @@ function woRenderProgExoChart(canvasId){
 /* ════════════════════════════════════════
    EXERCICES EN VEILLE — Storage
 ════════════════════════════════════════ */
-function woPausedGet(){ return lsJSON('kcalos_wo_paused',[]); }
-function woPausedSet(a){ localStorage.setItem('kcalos_wo_paused',JSON.stringify(a)); }
-function woPausedHas(name){ return woPausedGet().includes(name); }
-function woPausedAdd(name){ const p=new Set(woPausedGet());p.add(name);woPausedSet([...p]); }
-function woPausedRemove(name){ const p=new Set(woPausedGet());p.delete(name);woPausedSet([...p]); }
+/* La mise en veille est PAR TYPE DE SÉANCE : format { typeId: [noms] }.
+   Mettre un exo en veille dans "Push" ne le retire pas de "Upper".
+   Ancien format (tableau global) : migré à la lecture en rattachant chaque
+   nom aux types de séance où il apparaît déjà (comportement inchangé pour
+   les veilles existantes, chaque type peut ensuite être réactivé seul). */
+function woPausedMap(){
+  // Lecture brute (pas lsJSON) : lsJSON renverrait {} pour l'ancien format tableau
+  // (type différent du fallback) et la migration ne se ferait jamais.
+  let raw;
+  try{ raw = JSON.parse(localStorage.getItem('kcalos_wo_paused')||'null'); }catch(e){ raw = null; }
+  if(!Array.isArray(raw)) return (raw && typeof raw==='object') ? raw : {};
+  // Migration unique de l'ancien format : seule écriture faite par une lecture.
+  const map = {};
+  if(raw.length){
+    woGetTypeOrder().forEach(tid=>{
+      const names = new Set();
+      woV2GetSessions(tid).forEach(s=>(s.exercises||[]).forEach(e=>{ if(raw.includes(e.name)) names.add(e.name); }));
+      if(names.size) map[tid] = [...names];
+    });
+  }
+  woPausedSaveMap(map);
+  return map;
+}
+function woPausedSaveMap(m){ localStorage.setItem('kcalos_wo_paused',JSON.stringify(m)); }
+function woPausedGet(type){ return (woPausedMap()[type]||[]).slice(); }
+function woPausedHas(name,type){ return woPausedGet(type).includes(name); }
+function woPausedAdd(name,type){
+  if(!type) return;
+  const m=woPausedMap(); const set=new Set(m[type]||[]); set.add(name); m[type]=[...set]; woPausedSaveMap(m);
+}
+// Sans type : retire le nom de TOUS les types (suppression définitive).
+function woPausedRemove(name,type){
+  const m=woPausedMap();
+  Object.keys(m).forEach(tid=>{
+    if(type && tid!==type) return;
+    m[tid]=(m[tid]||[]).filter(n=>n!==name);
+    if(!m[tid].length) delete m[tid];
+  });
+  woPausedSaveMap(m);
+}
+// Renommage : remplace le nom dans tous les types où il était en veille.
+function woPausedRename(oldName,newName){
+  const m=woPausedMap();
+  Object.keys(m).forEach(tid=>{ m[tid]=[...new Set((m[tid]||[]).map(n=>n===oldName?newName:n))]; });
+  woPausedSaveMap(m);
+}
 
 /* ════════════════════════════════════════
    VOLUME TABLE — Par groupe musculaire
@@ -23605,7 +23701,7 @@ function woStartSession(type){
       // mégarde (mais pas mis en veille / supprimé explicitement) ne doit pas
       // disparaître silencieusement de la pré-saisie suivante. Les exos supprimés
       // définitivement ne sont jamais re-proposés.
-      const paused        = new Set([...woPausedGet(), ...woDeletedExosGet()]);
+      const paused        = new Set([...woPausedGet(type), ...woDeletedExosGet()]);
       const recentSessions = sessions.filter(s=>s.date<date).slice(-WO_PRELOAD_SESSIONS).reverse();
       const seenNames = new Set();
       const preloaded = [];
@@ -24491,7 +24587,7 @@ function woDraftRenameExo(ei, oldName){
     if(changed) woV2SaveSessions(tid, sessions);
   });
   // Mettre à jour la liste en veille si l'ancien nom y était
-  if(woPausedHas(oldName)){ woPausedRemove(oldName); woPausedAdd(name); }
+  woPausedRename(oldName, name);
   toast(`Exercice renommé en "${name}"`,'var(--teal)');
   woRenderSession();
 }
@@ -24500,12 +24596,12 @@ function woDraftRenameExo(ei, oldName){
 function woDraftPauseExo(ei){
   const d=woDraftGet(); if(!d) return;
   const exo=d.exercises[ei]; if(!exo) return;
-  woPausedAdd(exo.name);
+  woPausedAdd(exo.name, d.type);
   d.exercises.splice(ei,1);
   woDraftSet(d);
   woRenderSession();
   woRenderUserExoList();
-  toast(exo.name+' mis en veille','var(--muted)');
+  toast(exo.name+' mis en veille pour cette séance','var(--muted)');
 }
 
 /* ── Historique des exercices de ce type (autocomplete) ── */
@@ -24602,7 +24698,7 @@ function woAddExoInline(forceMuscle, forceId, forceCardio){
   // Si l'exo était en veille, le fait de le rajouter manuellement le réactive :
   // sinon il resterait exclu du pré-remplissage des séances futures malgré
   // une utilisation bien réelle et récente (bug historique).
-  if(woPausedHas(name)) woPausedRemove(name);
+  if(woPausedHas(name, d.type)) woPausedRemove(name, d.type);
   inp.value='';
   inp.focus();
   woRenderSession();
@@ -27489,7 +27585,7 @@ function computeBilanReport(start, end) {
     nb: nb, logged: foodDays.length, kept: cnt('kept'), forced: cnt('forced'), excluded: cnt('excluded'), missing: cnt('missing'),
     noFood: bal.days.filter(function(d) { return !d.hasFood; }).length, noDep: bal.days.filter(function(d) { return d.hasFood && !d.hasDep; }).length,
     avgApport: balOk ? bal.avgApport : null, avgDep: avgDep, avgBal: avgBal, avgGoal: avgGoal,
-    cumBal: balOk ? bal.includedBalances.reduce(function(a, b) { return a + b; }, 0) : null,
+    cumBal: balOk ? bal.cumBalance : null,
     nWeigh: wt.n || 0, slopeDay: weightOk ? wt.slopePerDay : null, w0: chart ? chart.w0 : null, meanW: meanW,
     days: bal.days.map(function(d) { return { date: d.date, state: d.state, apport: d.hasFood ? d.apportKcal : null, dep: d.hasDep ? d.depenseKcal : null, bal: (d.hasFood && d.hasDep) ? d.balance : null, goal: d.goalKcal }; }),
   };
@@ -28200,7 +28296,7 @@ function computeBilanExpenditure(per, bal, fitness, profile, meanW, goal, se) {
   var sum = { bmr: 0, eat: 0, neat: 0, tef: 0, tdee: 0 };
   bal.days.forEach(function(d) {
     var f = fitness.find(function(x) { return x.date === d.date; });
-    var comp = d.included ? computeTDEE(f || null, d.apportKcal, profile, f ? (f.steps || 0) : 0) : null;
+    var comp = d.included ? computeTDEE(f || { date: d.date }, d.apportKcal, profile, f ? (f.steps || 0) : 0) : null;
     if (f && f.steps > 0) {
       stepsArr.push(f.steps);
       var wd = (new Date(d.date + 'T12:00').getDay() + 6) % 7; wdS[wd] += f.steps; wdN[wd]++;
